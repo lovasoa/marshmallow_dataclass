@@ -589,9 +589,12 @@ def _internal_class_schema(
 def _field_by_type(
     typ: Union[type, Any], base_schema: Optional[Type[marshmallow.Schema]]
 ) -> Optional[Type[marshmallow.fields.Field]]:
-    return (
-        base_schema and base_schema.TYPE_MAPPING.get(typ)
-    ) or marshmallow.Schema.TYPE_MAPPING.get(typ)
+    try:
+        return (
+            base_schema and base_schema.TYPE_MAPPING.get(typ)
+        ) or marshmallow.Schema.TYPE_MAPPING.get(typ)
+    except TypeError:
+        return None
 
 
 def _field_by_supertype(
@@ -719,35 +722,56 @@ def _field_for_generic_type(
     return None
 
 
+def _apply_default_metadata(typ: type, default: Any, metadata: Dict[str, Any]) -> None:
+    if default is not marshmallow.missing:
+        metadata.setdefault("dump_default", default)
+        # 'missing' must not be set for required fields.
+        if not metadata.get("required"):
+            metadata.setdefault("load_default", default)
+    else:
+        metadata.setdefault("required", not typing_inspect.is_optional_type(typ))
+
+
+def _apply_optional_metadata(metadata: Dict[str, Any]) -> None:
+    metadata["allow_none"] = metadata.get("allow_none", True)
+    metadata["dump_default"] = metadata.get("dump_default", None)
+    if not metadata.get("required"):
+        metadata["load_default"] = metadata.get("load_default", None)
+    metadata.setdefault("required", False)
+
+
 def _field_for_annotated_type(
-    typ: type,
-    **metadata: Any,
+    subtyp: type,
+    annotations: Tuple[Any, ...],
+    default: Any,
+    metadata: Dict[str, Any],
 ) -> Optional[marshmallow.fields.Field]:
     """
-    If the type is an Annotated interface, resolve the arguments and construct the appropriate Field.
+    If an Annotated type carries marshmallow Field metadata, construct and return it.
     """
-    origin = typing_extensions.get_origin(typ)
-    arguments = typing_extensions.get_args(typ)
-    if origin and origin is Annotated:
-        marshmallow_annotations = [
-            arg
-            for arg in arguments[1:]
-            if (inspect.isclass(arg) and issubclass(arg, marshmallow.fields.Field))
-            or isinstance(arg, marshmallow.fields.Field)
-        ]
-        if marshmallow_annotations:
-            if len(marshmallow_annotations) > 1:
-                warnings.warn(
-                    "Multiple marshmallow Field annotations found. Using the last one."
-                )
+    marshmallow_annotations = [
+        arg
+        for arg in annotations
+        if (inspect.isclass(arg) and issubclass(arg, marshmallow.fields.Field))
+        or isinstance(arg, marshmallow.fields.Field)
+    ]
+    if not marshmallow_annotations:
+        return None
 
-            field = marshmallow_annotations[-1]
-            # Got a field instance, return as is. User must know what they're doing
-            if isinstance(field, marshmallow.fields.Field):
-                return field
+    if len(marshmallow_annotations) > 1:
+        warnings.warn(
+            "Multiple marshmallow Field annotations found. Using the last one."
+        )
 
-            return field(**metadata)
-    return None
+    field = marshmallow_annotations[-1]
+    # Got a field instance, return as is. User must know what they're doing
+    if isinstance(field, marshmallow.fields.Field):
+        return field
+
+    _apply_default_metadata(subtyp, default, metadata)
+    if typing_inspect.is_optional_type(subtyp):
+        _apply_optional_metadata(metadata)
+    return field(**metadata)
 
 
 def _field_for_union_type(
@@ -758,11 +782,7 @@ def _field_for_union_type(
     arguments = typing_extensions.get_args(typ)
     if typing_inspect.is_union_type(typ):
         if typing_inspect.is_optional_type(typ):
-            metadata["allow_none"] = metadata.get("allow_none", True)
-            metadata["dump_default"] = metadata.get("dump_default", None)
-            if not metadata.get("required"):
-                metadata["load_default"] = metadata.get("load_default", None)
-            metadata.setdefault("required", False)
+            _apply_optional_metadata(metadata)
         subtypes = [t for t in arguments if t is not NoneType]  # type: ignore
         if len(subtypes) == 1:
             return _field_for_schema(
@@ -843,14 +863,6 @@ def _field_for_schema(
 
     metadata = {} if metadata is None else dict(metadata)
 
-    if default is not marshmallow.missing:
-        metadata.setdefault("dump_default", default)
-        # 'missing' must not be set for required fields.
-        if not metadata.get("required"):
-            metadata.setdefault("load_default", default)
-    else:
-        metadata.setdefault("required", not typing_inspect.is_optional_type(typ))
-
     # If the field was already defined by the user
     predefined_field = metadata.get("marshmallow_field")
     if predefined_field:
@@ -862,7 +874,19 @@ def _field_for_schema(
     # Base types
     field = _field_by_type(typ, base_schema)
     if field:
+        _apply_default_metadata(typ, default, metadata)
         return field(**metadata)
+
+    if typing_extensions.get_origin(typ) is Annotated:
+        arguments = typing_extensions.get_args(typ)
+        annotated_field = _field_for_annotated_type(
+            arguments[0], arguments[1:], default, metadata
+        )
+        if annotated_field is not None:
+            return annotated_field
+        return _field_for_schema(arguments[0], default, metadata, base_schema)
+
+    _apply_default_metadata(typ, default, metadata)
 
     if typ is Any:
         metadata.setdefault("allow_none", True)
@@ -914,10 +938,6 @@ def _field_for_schema(
         else:
             subtyp = Any
         return _field_for_schema(subtyp, default, metadata, base_schema)
-
-    annotated_field = _field_for_annotated_type(typ, **metadata)
-    if annotated_field:
-        return annotated_field
 
     union_field = _field_for_union_type(typ, base_schema, **metadata)
     if union_field:
